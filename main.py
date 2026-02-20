@@ -7,6 +7,7 @@ import argparse
 import html
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -29,6 +30,7 @@ TIMESTAMP_CUE_RE = re.compile(
 TIMESTAMP_LINE_RE = re.compile(r"^\s*\[?(\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?\]?\s*$")
 CHAPTER_LINE_RE = re.compile(r"^\s*(\d{1,2}:)?\d{1,2}:\d{2}\s+\S+")
 URL_RE = re.compile(r"https?://\S+|www\.\S+")
+HTTP_5XX_RE = re.compile(r"\b(500|502|503|504)\b")
 
 
 class StageError(RuntimeError):
@@ -51,6 +53,16 @@ def parse_args() -> argparse.Namespace:
         "--force",
         action="store_true",
         help="Reprocesa todos los videos y agrega nuevas lineas al manifest",
+    )
+    parser.add_argument(
+        "--cookies-from-browser",
+        default="",
+        help="Browser para extraer cookies de yt-dlp (chrome|firefox|safari|edge)",
+    )
+    parser.add_argument(
+        "--cookies",
+        default="",
+        help="Ruta a cookies.txt (formato Netscape) para yt-dlp",
     )
     return parser.parse_args()
 
@@ -104,6 +116,7 @@ def write_phase4_summary(
     *,
     totals: dict[str, int],
     transcript_counts: dict[str, int],
+    transcript_issue_counts: dict[str, int],
     video_errors: list[tuple[str, str]],
     duration_seconds: int,
 ) -> None:
@@ -122,6 +135,8 @@ def write_phase4_summary(
         f"transcript_youtube: {transcript_counts.get('youtube', 0)}",
         f"transcript_asr: {transcript_counts.get('asr', 0)}",
         f"transcript_none: {transcript_counts.get('none', 0)}",
+        f"transcript_errors: {transcript_issue_counts.get('errors', 0)}",
+        f"transcript_rate_limited_429: {transcript_issue_counts.get('rate_limited_429', 0)}",
         f"duration_seconds: {duration_seconds}",
         "errores:",
     ]
@@ -452,12 +467,77 @@ def select_caption_track(xml_payload: str) -> dict[str, str] | None:
     return tracks[0]
 
 
-def fetch_youtube_transcript(video_id: str) -> str | None:
+def is_youtube_rate_limited(message: str) -> bool:
+    lowered = message.lower()
+    return "429" in lowered or "too many requests" in lowered
+
+
+def is_transient_caption_error(message: str) -> bool:
+    lowered = message.lower()
+    if is_youtube_rate_limited(message):
+        return True
+    if HTTP_5XX_RE.search(lowered):
+        return True
+    transient_tokens = (
+        "timeout",
+        "timed out",
+        "temporarily unavailable",
+        "connection reset",
+        "network error",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+    )
+    return any(token in lowered for token in transient_tokens)
+
+
+def is_no_subtitles_message(message: str) -> bool:
+    lowered = message.lower()
+    no_subs_tokens = (
+        "no subtitles",
+        "no automatic captions",
+        "subtitles for the requested languages",
+        "did not match any language",
+    )
+    return any(token in lowered for token in no_subs_tokens)
+
+
+def normalize_caption_error(message: str) -> str:
+    compact = re.sub(r"\s+", " ", message).strip()
+    if compact.startswith("youtube_rate_limited_429:") or compact.startswith(
+        "youtube_captions_fetch_failed:"
+    ):
+        return compact
+    if is_youtube_rate_limited(compact):
+        return f"youtube_rate_limited_429: {compact}"
+    return f"youtube_captions_fetch_failed: {compact}"
+
+
+def caption_retry_sleep_seconds(attempt: int) -> float:
+    base_delay = min(32.0, 2.0 * (2 ** (attempt - 1)))
+    jitter = random.uniform(0.8, 1.2)
+    return max(0.1, base_delay * jitter)
+
+
+def http_get_text_with_caption_retry(url: str, *, stage: str, timeout: int = 30) -> str:
+    last_error: StageError | None = None
+    for attempt in range(1, 6):
+        try:
+            return http_get_text(url, stage=stage, timeout=timeout)
+        except StageError as exc:
+            last_error = exc
+            if attempt >= 5 or not is_transient_caption_error(exc.message):
+                break
+            time.sleep(caption_retry_sleep_seconds(attempt))
+    if last_error is None:
+        raise StageError(stage, "youtube_captions_fetch_failed: error desconocido")
+    raise StageError(stage, normalize_caption_error(last_error.message))
+
+
+def fetch_timedtext_transcript(video_id: str) -> str | None:
     list_url = f"{YOUTUBE_TIMEDTEXT_BASE}?{urlencode({'type': 'list', 'v': video_id})}"
-    try:
-        list_payload = http_get_text(list_url, stage="captions.list")
-    except StageError:
-        return None
+    list_payload = http_get_text_with_caption_retry(list_url, stage="captions.list")
 
     track = select_caption_track(list_payload)
     if not track:
@@ -475,10 +555,12 @@ def fetch_youtube_transcript(video_id: str) -> str | None:
 
     transcript_url = f"{YOUTUBE_TIMEDTEXT_BASE}?{urlencode(params)}"
     try:
-        payload = http_get_text(transcript_url, stage="captions.download")
+        payload = http_get_text_with_caption_retry(transcript_url, stage="captions.download")
         data = json.loads(payload)
-    except (StageError, json.JSONDecodeError):
-        return None
+    except StageError as exc:
+        raise StageError(exc.stage, normalize_caption_error(exc.message))
+    except json.JSONDecodeError as exc:
+        raise StageError("captions.download", normalize_caption_error(f"JSON invalido: {exc}"))
 
     pieces: list[str] = []
     for event in data.get("events", []):
@@ -492,6 +574,152 @@ def fetch_youtube_transcript(video_id: str) -> str | None:
 
     cleaned = clean_transcript_text("\n".join(pieces))
     return cleaned or None
+
+
+def extract_vtt_transcript(vtt_payload: str) -> str | None:
+    pieces: list[str] = []
+    for raw_line in vtt_payload.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line == "WEBVTT":
+            continue
+        if line.startswith(("Kind:", "Language:", "NOTE")):
+            continue
+        if "-->" in line:
+            continue
+        if line.isdigit():
+            continue
+        # Elimina tags VTT/HTML (<c>, <i>, etc.) y normaliza espacios.
+        text = re.sub(r"<[^>]+>", "", line)
+        text = html.unescape(text).strip()
+        if not text:
+            continue
+        text = re.sub(r"\s+", " ", text)
+        if pieces and pieces[-1] == text:
+            continue
+        pieces.append(text)
+    cleaned = clean_transcript_text("\n".join(pieces))
+    return cleaned or None
+
+
+def choose_best_subtitle_file(candidates: list[Path]) -> Path:
+    lang_tokens = (".es-419.", ".es-es.", ".es.", ".en-us.", ".en-gb.", ".en.")
+
+    def rank(path: Path) -> tuple[int, int, str]:
+        name = path.name.lower()
+        lang_rank = len(lang_tokens)
+        for idx, token in enumerate(lang_tokens):
+            if token in name:
+                lang_rank = idx
+                break
+        size_rank = -path.stat().st_size
+        return (lang_rank, size_rank, name)
+
+    return min(candidates, key=rank)
+
+
+def run_caption_subprocess_with_retry(cmd: list[str], *, stage: str, timeout: int):
+    last_error: StageError | None = None
+    for attempt in range(1, 6):
+        try:
+            return run_subprocess(cmd, stage=stage, timeout=timeout)
+        except StageError as exc:
+            last_error = exc
+            if attempt >= 5 or not is_transient_caption_error(exc.message):
+                break
+            time.sleep(caption_retry_sleep_seconds(attempt))
+    if last_error is None:
+        raise StageError(stage, "youtube_captions_fetch_failed: error desconocido")
+    raise StageError(stage, normalize_caption_error(last_error.message))
+
+
+def fetch_ytdlp_subtitle_transcript(
+    video_id: str,
+    *,
+    cookies_from_browser: str | None = None,
+    cookies_path: str | None = None,
+) -> str | None:
+    ytdlp_bin = shutil.which("yt-dlp")
+    if not ytdlp_bin:
+        return None
+
+    video_url = f"https://www.youtube.com/watch?v={video_id}"
+    with tempfile.TemporaryDirectory(prefix="y2md_subs_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        output_template = tmp_path / f"{video_id}.%(id)s.%(ext)s"
+        cmd = [
+            ytdlp_bin,
+            "--skip-download",
+            "--quiet",
+            "--no-warnings",
+            "--write-auto-subs",
+            "--write-subs",
+            "--sub-langs",
+            "es.*,es,en.*,en",
+            "--sub-format",
+            "vtt",
+        ]
+        if cookies_from_browser:
+            cmd.extend(["--cookies-from-browser", cookies_from_browser])
+        elif cookies_path:
+            cookies_file = Path(cookies_path)
+            if not cookies_file.exists():
+                raise StageError(
+                    "captions.ytdlp",
+                    normalize_caption_error(f"cookies file no existe: {cookies_path}"),
+                )
+            cmd.extend(["--cookies", str(cookies_file)])
+
+        cmd.extend(["-o", str(output_template), video_url])
+        try:
+            run_caption_subprocess_with_retry(cmd, stage="captions.ytdlp", timeout=180)
+        except StageError as exc:
+            if is_no_subtitles_message(exc.message):
+                return None
+            raise
+
+        vtt_candidates = sorted(tmp_path.glob("*.vtt"))
+        if not vtt_candidates:
+            return None
+
+        best_vtt = choose_best_subtitle_file(vtt_candidates)
+        vtt_payload = best_vtt.read_text(encoding="utf-8", errors="replace")
+        return extract_vtt_transcript(vtt_payload)
+
+
+def fetch_youtube_transcript(
+    video_id: str,
+    *,
+    cookies_from_browser: str | None = None,
+    cookies_path: str | None = None,
+) -> str | None:
+    timedtext_error: StageError | None = None
+
+    try:
+        timedtext_transcript = fetch_timedtext_transcript(video_id)
+        if timedtext_transcript:
+            return timedtext_transcript
+    except StageError as exc:
+        timedtext_error = exc
+
+    try:
+        ytdlp_transcript = fetch_ytdlp_subtitle_transcript(
+            video_id,
+            cookies_from_browser=cookies_from_browser,
+            cookies_path=cookies_path,
+        )
+        if ytdlp_transcript:
+            return ytdlp_transcript
+    except StageError as exc:
+        if timedtext_error is not None:
+            combined = f"{timedtext_error.message}; ytdlp_fallback_failed: {exc.message}"
+            raise StageError("captions", normalize_caption_error(combined))
+        raise
+
+    if timedtext_error is not None:
+        raise timedtext_error
+    return None
 
 
 def get_whisper_bin() -> str:
@@ -771,6 +999,10 @@ def has_required_metadata(record: dict) -> tuple[bool, str | None]:
 def main() -> int:
     args = parse_args()
     start_time = time.monotonic()
+    cookies_from_browser = args.cookies_from_browser.strip() or None
+    cookies_path = args.cookies.strip() or None
+    if cookies_from_browser:
+        cookies_path = None
     out_dir = Path(args.out)
     ensure_output_artifacts(out_dir)
     ensure_out_dir(out_dir)
@@ -862,6 +1094,7 @@ def main() -> int:
     ok_count = 0
     error_count = 0
     transcript_counts = {"youtube": 0, "asr": 0, "none": 0}
+    transcript_issue_counts = {"errors": 0, "rate_limited_429": 0}
     video_errors: list[tuple[str, str]] = []
 
     for record in records:
@@ -889,20 +1122,38 @@ def main() -> int:
         transcript_source = "none"
         transcript_text = ""
         transcript_error: str | None = None
-        youtube_transcript = fetch_youtube_transcript(video_id)
+        youtube_transcript: str | None = None
+        try:
+            youtube_transcript = fetch_youtube_transcript(
+                video_id,
+                cookies_from_browser=cookies_from_browser,
+                cookies_path=cookies_path,
+            )
+        except StageError as exc:
+            transcript_source = "youtube"
+            transcript_error = normalize_caption_error(exc.message)
+
         if youtube_transcript:
             transcript_source = "youtube"
             transcript_text = youtube_transcript
         else:
             if args.no_asr:
-                transcript_source = "none"
+                if transcript_error is None:
+                    transcript_source = "none"
+                else:
+                    transcript_source = "youtube"
             else:
                 try:
                     transcript_text = transcribe_with_asr(video_id)
                     transcript_source = "asr"
+                    transcript_error = None
                 except StageError as exc:
-                    transcript_source = "none"
-                    transcript_error = f"transcript_unavailable: {exc.message}"
+                    if transcript_error is None:
+                        transcript_source = "none"
+                        transcript_error = f"transcript_unavailable: {exc.message}"
+                    else:
+                        transcript_source = "youtube"
+                        transcript_error = f"{transcript_error}; asr_fallback_failed: {exc.message}"
 
         generated_files: list[str] = []
         status = "ok"
@@ -918,6 +1169,9 @@ def main() -> int:
             ok_count += 1
         else:
             status = "error"
+            transcript_issue_counts["errors"] += 1
+            if "youtube_rate_limited_429:" in transcript_error:
+                transcript_issue_counts["rate_limited_429"] += 1
             video_errors.append((video_id, transcript_error))
             error_count += 1
 
@@ -947,6 +1201,7 @@ def main() -> int:
         out_dir,
         totals=totals,
         transcript_counts=transcript_counts,
+        transcript_issue_counts=transcript_issue_counts,
         video_errors=video_errors,
         duration_seconds=duration_seconds,
     )
